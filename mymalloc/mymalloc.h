@@ -3,6 +3,25 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if defined(FREESTANDING)
+// x86_64 下调用 syscall SYS_gettid  = 186 获取线程 ID，返回值是一个非负整数
+static inline int gettid_(void) {
+    int tid;
+    __asm__ volatile("syscall" : "=a"(tid) : "a"(186) : "rcx", "r11", "memory");
+    return tid;
+}
+#else
+#include <sys/syscall.h>
+#include <unistd.h>
+
+// 用 syscall(SYS_gettid) 而不是 gettid()：glibc 的 gettid() 声明在 _GNU_SOURCE 之下，
+// 本头文件可能在任何 <stdio.h> / <pthread.h> 之后被包含，那时 _GNU_SOURCE 已经失效，
+// 会退化成隐式声明（-Wimplicit-function-declaration）。syscall() 在 __USE_MISC 下就有声明。
+static inline int gettid_(void) {
+    return (int)syscall(SYS_gettid);
+}
+#endif
+
 // 自旋锁
 typedef struct {
     atomic_int status; // 0 表示未锁定，1 表示已锁定
@@ -17,7 +36,14 @@ typedef struct {
 #define ALIGN_UP(size, align) (((size) + (size_t)(align) - 1) & ~((size_t)(align) - 1))
 #define LARGE_BLOCK_THRESHOLD 8192u // 大块内存分配的阈值，超过该值使用大块分配策略
 #define MIN_BLOCK             16u // 最小分配块大小，8B 对齐，至少 16B（8B 用于存储 chunk_base | (class+1)）
-#define BIN_CAP               32u // 每个 shard 的 bin 的最大容量，超过该容量的空闲块会被释放到全局池中
+
+// 每个 (shard, class) 最多缓存多少字节的空闲块。按字节而不是按块数：
+// 如果按块数，class 39（8 KiB/块）一个 shard 就能驻留 32×8 KiB = 256 KiB，
+// 线程反复生灭时会把内存“钉”在各个 shard 里。
+#define BIN_BUDGET_BYTES 65536u
+#define BIN_MIN_BLOCKS   2u
+#define BIN_MAX_BLOCKS   64u
+#define REFILL_BATCH     16u // 每次从全局池 refill 到 shard 的 bin 的块数
 
 // 按照大小分块申请的内存
 // 一块内存只能来自大块直接获取，或者来自 chunk 中的小块
@@ -82,6 +108,19 @@ static inline unsigned block_size_of(unsigned c) {
     return cap_of(c) + (unsigned)sizeof(small_hdr_t);
 }
 
+// bin 的“保留块数”：预算的一半按块大小折算，再夹在 [BIN_MIN_BLOCKS, BIN_MAX_BLOCKS]
+// - 小块：块多但总字节小（class 0 -> 64 块 = 1 KiB）
+// - 大块：块少（class 39 -> 4 块 ≈ 32 KiB），避免单个 shard 驻留太多大块
+static inline uint32_t bin_keep_blocks(unsigned c) {
+    uint32_t bs = block_size_of(c);
+    uint32_t k  = (BIN_BUDGET_BYTES / 2) / bs;
+    if (k < BIN_MIN_BLOCKS)
+        k = BIN_MIN_BLOCKS;
+    if (k > BIN_MAX_BLOCKS)
+        k = BIN_MAX_BLOCKS;
+    return k;
+}
+
 // 大块内存头：16B
 // myfree 把 ptr-8 处的整个 8 字节当作 tag 解码（tag == 0 即大块），
 // 所以 magic 的低 12 位必须为 0；高位只是签名，可任取，但要求非 0 且固定。
@@ -137,27 +176,74 @@ typedef struct {
 } bin_t;               // 16B
 
 // shard(分片) 是 mymalloc 的核心数据结构，存储了 NCLASS 个小块的空闲链表
+// 上锁顺序：先锁 shard，再锁 pool，避免死锁
 typedef struct {
     bin_t bins[NCLASS]; // 小块的空闲链表数组
     spinlock_t lock; // 保护 bins 的自旋锁，同一 shard 被两个 tid 同时访问时需要加锁
-} shard_t;           // 16B * NCLASS + 4B + 4B = 648B
+} __attribute__((aligned(64))) shard_t; // 648B -> 对齐到 64B 后 sizeof = 704B：
+// 否则相邻两个 shard 的 bins 尾部会和下一个 shard 的 lock 共用一条 cache line，
+// 跨 shard 的伪共享会把“分片”的效果抵消掉。
 
 // pool_t 是 mymalloc 的顶层数据结构
 typedef struct { // 每个 class 的全局池（slow path）
     free_node_t *head;
     uint32_t     n;
     uint32_t     _pad;
-    spinlock_t   lock; // 保护该 class 全局空闲链的自旋锁（slow path）
-} pool_t;              // 16B + 4B + 4B = 24B
+    spinlock_t   lock;                 // 保护该 class 全局空闲链的自旋锁（slow path）
+} __attribute__((aligned(64))) pool_t; // 24B -> 64B：两个 pool 的锁不会挤在同一条 cache line
 
-#define NSHARD 16u // shard 的数量，必须是 2 的幂
+#ifndef SHARD_BITS
+// 2^6 = 64 个 shard：实测 16 线程时 16 片会退化到 74~152 ns，64 片稳定 ~17 ns
+#define SHARD_BITS 6u
+#endif
+#define NSHARD (1u << SHARD_BITS) // shard 的数量，必须是 2 的幂
 
-// 锁定传入的自旋锁，属于乐观锁，可能会自旋等待
+// ---- 步骤 5：可关闭的统计（-DMYMALLOC_STATS 打开；OJ / check 产物里必须消失）----
+// 计数器用 __atomic_fetch_add 累加，多线程跑也能得到准确值；打开后会有测量开销，
+// 所以性能数据只用于“同一开关下的横向对比”，不要和关闭统计的数字直接比。
+#ifdef MYMALLOC_STATS
+struct mymalloc_stats {
+    unsigned long lock_ops;      // spin_lock 调用次数
+    unsigned long lock_spins;    // CAS 失败次数（争抢强度）
+    unsigned long vmalloc_calls; // chunk_create + alloc_large 的 vmalloc 次数
+    unsigned long vmalloc_bytes;
+    unsigned long vmfree_calls; // free_large 的 vmfree 次数
+    unsigned long vmfree_bytes;
+    unsigned long chunks; // 建过多少个 chunk
+    unsigned long large_allocs;
+    unsigned long refills;       // bin_refill 次数
+    unsigned long refill_blocks; // 往 bin 里补了多少块
+    unsigned long trims;         // bin_trim 次数
+    unsigned long trim_blocks;   // 还回 pool 多少块
+    unsigned long alloc_calls[NCLASS];
+    unsigned long free_calls[NCLASS];
+};
+extern struct mymalloc_stats mymalloc_stats;
+
+#define M5_STAT_ADD(field, v)                                                                      \
+    __atomic_fetch_add(&mymalloc_stats.field, (unsigned long)(v), __ATOMIC_RELAXED)
+#else
+#define M5_STAT_ADD(field, v) ((void)0)
+#endif
+
+// 锁定传入的自旋锁：test-and-test-and-set
+// 先普通读（不发 RFO），脏了才 CAS，并在失败时 pause；
+// 比“无条件 CAS 自旋”的总线/一致性流量小很多。
 static inline void spin_lock(spinlock_t *lock) {
-    int expected;
-    do {
-        expected = UNLOCKED;
-    } while (!atomic_compare_exchange_strong(&lock->status, &expected, LOCKED));
+    M5_STAT_ADD(lock_ops, 1);
+    for (;;) {
+        if (atomic_load_explicit(&lock->status, memory_order_relaxed) == UNLOCKED) {
+            int expected = UNLOCKED;
+            if (atomic_compare_exchange_strong_explicit(
+                    &lock->status, &expected, LOCKED, memory_order_acquire, memory_order_relaxed)) {
+                return;
+            }
+        }
+        M5_STAT_ADD(lock_spins, 1);
+#if defined(__x86_64__) || defined(__i386__)
+        __asm__ volatile("pause" ::: "memory"); // 让出流水线/降低总线压力
+#endif
+    }
 }
 
 // 解锁传入的自旋锁
@@ -173,6 +259,23 @@ void  myfree(void *ptr);
 void *vmalloc(void *addr, size_t length);
 void  vmfree(void *addr, size_t length);
 
-// 注意：list_* / chunk_* / alloc_* / free_* 都是 mymalloc.c 的内部实现，
-// 声明留在 .c 里。若写到本头文件，start.c / tests/*.c 会各自看到一组
-// “声明了 static 但未定义”的函数，触发 -Wunused-function 而无法链接。
+// 获取当前线程的 shard 索引。
+// 用“栈地址”当线程标识：每个线程的栈是不同的一段虚拟地址，取页号（>> 12）后哈希。
+// 为什么不用 gettid：
+//   1. gettid 是一次系统调用（~70 ns），而一次 malloc 本身才几十 ns，等于把开销翻倍；
+//   2. freestanding 下没有 TLS，没法把 tid 缓存起来（函数内 static 是进程级共享的）。
+// 为什么栈地址够了：本设计里 free 进“释放者当前 shard”，并不要求 malloc/free 落在
+// 同一个 shard，所以线程标识只要“大多数时候按线程稳定”即可。
+// 代价：同一线程栈深变化超过 4 KiB 时会换 shard，只损失局部性，不影响正确性。
+// 需要做对照实验时，编译加 -DM5_SHARD_BY_TID 切回 gettid。
+static inline unsigned shard_of(void) {
+#ifdef M5_SHARD_BY_TID
+    uintptr_t t = (uintptr_t)gettid_();
+#else
+    uintptr_t t = (uintptr_t)&t >> 12; // 栈地址的页号：不同线程的栈页号不同
+#endif
+    // 斐波那契哈希：取乘积的高位。相邻线程栈相差 8 MiB 时分布最匀
+    // （实测 16 线程落到 14~15 个不同 shard，最坏 2 个线程共用 1 个；
+    //   原来的 xorshift 混合只有 9~12 个，最坏 3 个）
+    return (unsigned)((t * 0x9E3779B97F4A7C15ULL) >> (64 - SHARD_BITS));
+}

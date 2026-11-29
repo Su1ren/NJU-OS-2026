@@ -1,15 +1,18 @@
 #include "mymalloc.h"
 #include <stdint.h>
 
-spinlock_t big_lock; // 全局锁，所有线程竞争同一个锁
+// 由于 __thread 在 freestanding 环境下不可用
+// 正常 malloc 会做 thread-local 的 shard 缓存，避免频繁竞争全局锁
+// 这里没有 TLS，只能用 shard 数组模拟线程本地存储，用栈地址（页号）做索引
+// 收益来自：
+// 1. shard_of() 让不同线程落在不同 shard，减少竞争
+// 2. bin 按字节预算缓存空闲块（bin_keep_blocks），减少对全局 pool 的访问频率
+static shard_t shards[NSHARD];
+static pool_t  pools[NCLASS];
 
-static shard_t shards[NSHARD]; // 全局的 shard 分片数组，存储了 NCLASS 个小块的空闲链表
-static pool_t pools[NCLASS];
-
-// We don't need this malloc_count. You can remove it.
-// 暂时保留：tests/tests-trivial.c 的 concurrent 用例 extern 引用它，
-// 删掉会链接失败（步骤 6 清理时连同用例一起处理）。
-long malloc_count;
+#ifdef MYMALLOC_STATS
+struct mymalloc_stats mymalloc_stats;
+#endif
 
 /**
  * @brief 将 payload 压入空闲链表 head 的头部
@@ -141,6 +144,9 @@ static int chunk_create(unsigned class_id, free_node_t **out, uint32_t *n) {
     if (base == NULL) {
         return -1;
     }
+    M5_STAT_ADD(vmalloc_calls, 1);
+    M5_STAT_ADD(vmalloc_bytes, CHUNK_SIZE);
+    M5_STAT_ADD(chunks, 1);
     // 调用 chunk_init 初始化
     int ret = chunk_init(base, class_id, out, n);
     if (ret != 0) {
@@ -152,12 +158,116 @@ static int chunk_create(unsigned class_id, free_node_t **out, uint32_t *n) {
 }
 
 /**
+ * @brief 从指定 class_id 的 pool 里取一批空闲块
+ * @note 池空时先在锁外 chunk_create，再整条链发布回池，最后**只摘一批**给调用方
+ * @param class_id 指定的 class_id
+ * @param out 返回的一批空闲块（最多 REFILL_BATCH 个）
+ * @param n 实际返回的块数
+ * @return int 1 表示取到至少 1 块，0 表示 vmalloc 失败（真没内存）
+ */
+static int pool_refill(unsigned class_id, free_node_t **out, uint32_t *n) {
+    *out = NULL;
+    *n   = 0;
+
+    spin_lock(&pools[class_id].lock);
+    if (pools[class_id].head) {
+        // 如果 pool 还有空闲块，直接从 pool 取出 REFILL_BATCH 个块
+        *n = list_take(&pools[class_id].head, REFILL_BATCH, out);
+        pools[class_id].n -= *n;
+        spin_unlock(&pools[class_id].lock);
+        return 1;
+    }
+    // pool 为空：先放锁，再建 chunk（绝不在持锁时 vmalloc）
+    spin_unlock(&pools[class_id].lock);
+
+    free_node_t *chain = NULL;
+    uint32_t     nblk  = 0;
+    if (chunk_create(class_id, &chain, &nblk) != 0) {
+        return 0;
+    }
+
+    spin_lock(&pools[class_id].lock);
+    // 整条链发布到 pool：必须 list_splice，list_push 会把其余 nobj-1 块丢掉
+    list_splice(&pools[class_id].head, chain);
+    pools[class_id].n += nblk;
+    // 只回吐一批给调用方（bin），剩下的留在 pool 里给其它 shard
+    *n = list_take(&pools[class_id].head, REFILL_BATCH, out);
+    pools[class_id].n -= *n;
+    spin_unlock(&pools[class_id].lock);
+    return *n > 0;
+}
+
+/**
+ * @brief 重新填充指定 shard 的指定 class_id 的 bin
+ * @note 从 pool 批量取一批直接拼进 bin；返回 1 表示至少补到了 1 块，0 表示补不到（vmalloc 失败）
+ * @param shard_id 指定的 shard_id
+ * @param class_id 指定的 class_id
+ * @return int 1 表示补货成功，0 表示内存不足
+ */
+static int bin_refill(unsigned shard_id, unsigned class_id) {
+    free_node_t *batch = NULL;
+    uint32_t     n     = 0;
+
+    // 从 pool 取一批（pool 空时锁外建 chunk）
+    if (pool_refill(class_id, &batch, &n) == 0) {
+        return 0;
+    }
+    M5_STAT_ADD(refills, 1);
+    M5_STAT_ADD(refill_blocks, n);
+
+    spin_lock(&shards[shard_id].lock);
+    // 把这一批拼进本 shard 的 bin（最多超出 bin_keep_blocks 的一倍，由后续 free 触发 trim）
+    list_splice(&shards[shard_id].bins[class_id].head, batch);
+    shards[shard_id].bins[class_id].n += n;
+    spin_unlock(&shards[shard_id].lock);
+    return 1;
+}
+
+/**
+ * @brief 裁剪指定 shard 的指定 class_id 的 bin
+ * @note 超过字节预算时一次还到“保留块数”（预算的一半），多余的空闲块释放回全局 pool
+ * @param shard_id 指定的 shard_id
+ * @param class_id 指定的 class_id
+ */
+static void bin_trim(unsigned shard_id, unsigned class_id) {
+    free_node_t *excess_head = NULL;
+    uint32_t     excess_n    = 0;
+
+    spin_lock(&shards[shard_id].lock);
+    uint32_t cur  = shards[shard_id].bins[class_id].n;
+    uint32_t keep = bin_keep_blocks(class_id);
+    // 一次还到 keep：如果只还到“刚好不超预算”，下一次 free 又会超限，
+    // 变成“每 free 一次就抢一次 pool 锁”
+    if (cur > keep) {
+        excess_n = list_take(&shards[shard_id].bins[class_id].head, cur - keep, &excess_head);
+        shards[shard_id].bins[class_id].n -= excess_n;
+    }
+    spin_unlock(&shards[shard_id].lock); // 先放 shard 锁，再拿 pool 锁（保持 3b 的锁顺序）
+
+    if (excess_n == 0) {
+        return;
+    }
+    M5_STAT_ADD(trims, 1);
+    M5_STAT_ADD(trim_blocks, excess_n);
+    // 将多余的空闲块还回全局 pool
+    spin_lock(&pools[class_id].lock);
+    list_splice(&pools[class_id].head, excess_head);
+    pools[class_id].n += excess_n;
+    spin_unlock(&pools[class_id].lock);
+}
+
+/**
  * @brief 分配指定大小的大块内存，返回指向 payload 的指针
  *
  * @param size 申请的内存大小
  * @return void* 指向 payload 的指针，如果分配失败返回 NULL
  */
 static void *alloc_large(size_t size) {
+    // size + 头部 + 页对齐再向上取整会溢出（SIZE_MAX 附近）：回绕后 len 变成小值，
+    // 却给用户一个“能装 SIZE_MAX 字节”的指针 —— 必须直接返回 NULL。
+    if (size > SIZE_MAX - sizeof(large_hdr_t) - (PAGE_SIZE - 1)) {
+        return NULL;
+    }
     // 计算需要 vmalloc 的长度，包含 large_hdr_t 的大小
     // 向上对齐到 PAGE_SIZE
     size_t len  = ALIGN_UP(size + sizeof(large_hdr_t), PAGE_SIZE);
@@ -165,6 +275,9 @@ static void *alloc_large(size_t size) {
     if (base == NULL) {
         return NULL;
     }
+    M5_STAT_ADD(vmalloc_calls, 1);
+    M5_STAT_ADD(vmalloc_bytes, len);
+    M5_STAT_ADD(large_allocs, 1);
     // 初始化 large_hdr_t
     large_hdr_t *hdr = (large_hdr_t *)base;
     hdr->length      = len;
@@ -186,6 +299,8 @@ static void free_large(void *ptr) {
         // 错误的 free，忽略
         return;
     }
+    M5_STAT_ADD(vmfree_calls, 1);
+    M5_STAT_ADD(vmfree_bytes, hdr->length);
     vmfree(base, hdr->length);
 }
 
@@ -196,51 +311,46 @@ static void free_large(void *ptr) {
  * @return void* 指向 payload 的指针，如果分配失败返回 NULL
  */
 static void *alloc_small(unsigned class_id) {
-    // 持有 big_lock，保证线程安全
-    spin_lock(&big_lock);
-    // 从 class 所属 pool 的空闲链表中取出一个块
-    void *p = list_pop(&pools[class_id].head);
-    if (p) {
-        // 只有真正取到块才减计数：否则 uint32_t 会从 0 下溢成 UINT32_MAX
-        pools[class_id].n--;
+    unsigned s = shard_of(); // fast path 只碰 shards[s].lock
+
+    // 只能因为“真的没内存”才返回 NULL：
+    // bin_refill 补进来的块可能在重新加锁前就被同 shard 的其它线程抢光，
+    // 这时不能直接返回 NULL（那是伪失败），要接着补、接着抢。
+    for (;;) {
+        spin_lock(&shards[s].lock);
+        void *p = list_pop(&shards[s].bins[class_id].head);
+        if (p) {
+            // 只有真正取到块才减计数：否则 uint32_t 会从 0 下溢成 UINT32_MAX
+            shards[s].bins[class_id].n--;
+        }
+        spin_unlock(&shards[s].lock);
+        if (p) {
+            M5_STAT_ADD(alloc_calls[class_id], 1);
+            return p;
+        }
+
+        // 本地 bin 空（slow path）：从 pool 批量补一批再重试
+        if (bin_refill(s, class_id) == 0) {
+            return NULL; // vmalloc 失败，真的没有内存了
+        }
     }
-    spin_unlock(&big_lock);
-    if (p) {
-        // 成功分配
-        return p;
-    }
-    // 没有空闲块，则额外 vmalloc 一个 chunk 并初始化
-    free_node_t *new_head = NULL;
-    uint32_t     n        = 0;
-    if (chunk_create(class_id, &new_head, &n) != 0) {
-        // chunk_create 失败，释放 big_lock
-        return NULL;
-    }
-    // 将新创建的空闲链表头指针赋值给 out
-    // 持锁
-    spin_lock(&big_lock);
-    // 将新创建的空闲链表加入 pool 的空闲链表
-    // 注意：不能写 list_push(&pools[class_id].head, new_head)，那只会保留头节点，
-    // 把新 chunk 剩下的 nobj - 1 个块全部丢掉（每一个块都对应一个 chunk 的话，
-    // 内存会被瞬间吃光）
-    list_splice(&pools[class_id].head, new_head);
-    pools[class_id].n += n;
-    // 再次尝试分配一个返回
-    p = list_pop(&pools[class_id].head);
-    if (p) {
-        pools[class_id].n--;
-    }
-    spin_unlock(&big_lock);
-    return p;
 }
 
 static void free_small(void *ptr, unsigned class_id) {
-    // 持有 big_lock，保证线程安全
-    spin_lock(&big_lock);
-    // 将 ptr 压入 class 所属 pool 的空闲链表
-    list_push(&pools[class_id].head, ptr);
-    pools[class_id].n++;
-    spin_unlock(&big_lock);
+    // 跨线程 free 不做归属查找：直接进“释放者当前 shard”的同类 bin
+    unsigned s = shard_of();
+
+    spin_lock(&shards[s].lock);
+    // 注意传的是 payload 地址 ptr，不是块起点（块起点会把块头盖成 next）
+    list_push(&shards[s].bins[class_id].head, ptr);
+    uint32_t cur = ++shards[s].bins[class_id].n;
+    spin_unlock(&shards[s].lock);
+    M5_STAT_ADD(free_calls[class_id], 1);
+
+    // bin 的字节预算超了才批量还回全局池；自旋锁不可重入，必须放掉 shard 锁再 trim
+    if (cur > 2 * bin_keep_blocks(class_id)) {
+        bin_trim(s, class_id);
+    }
 }
 
 /**
@@ -250,13 +360,8 @@ static void free_small(void *ptr, unsigned class_id) {
  * @return void* 分配成功返回指向内存块的指针，失败返回 NULL
  */
 void *mymalloc(size_t size) {
-    // 大块直接向 vmalloc 要整段（无锁、可并行）；小块走 size class 的 pool
-    void *p = (size > LARGE_BLOCK_THRESHOLD) ? alloc_large(size) : alloc_small(class_of(size));
-    if (p) {
-        // 调试计数，concurrent 用例依赖它（步骤 6 清理时连用例一起删掉）
-        __atomic_fetch_add(&malloc_count, 1, __ATOMIC_RELAXED);
-    }
-    return p;
+    // 大块直接向 vmalloc 要整段（无锁、可并行）；小块走 size class 的 shard
+    return (size > LARGE_BLOCK_THRESHOLD) ? alloc_large(size) : alloc_small(class_of(size));
 }
 
 /**
@@ -276,5 +381,5 @@ void myfree(void *ptr) {
     } else if (tag <= NCLASS) {
         free_small(ptr, tag - 1);
     }
-    // tag > NCLASS 说明块头已被踩坏，直接丢弃，避免越界访问 pools[]
+    // tag > NCLASS 说明块头已被踩坏，直接丢弃，避免越界访问 shards[]
 }
