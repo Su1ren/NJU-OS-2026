@@ -79,6 +79,12 @@ void worker(void *arg) {
 }
 
 int main(int argc, char *argv[]) {
+
+    // 如果是测试模式，直接返回，执行 atexit 注册的测试函数
+    if (getenv("TK_RUN") || getenv("TK_VERBOSE")) {
+        return 0;
+    }
+
     // Socket variables
     int                server_socket, client_socket;
     struct sockaddr_in server_addr, client_addr;
